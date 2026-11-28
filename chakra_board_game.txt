@@ -1,0 +1,836 @@
+
+#include <Adafruit_NeoPixel.h>
+
+// ==================================================
+// CHAKRA DEFENDER
+// ESP8266 + 192 WS2812B LEDs
+// ==================================================
+
+#define LED_PIN       5       // GPIO5 = NodeMCU D1
+#define NUM_LEDS      192
+#define NUM_STRIPS    24
+#define LEDS_PER_STRIP 8
+
+#define BUTTON_CW     4        // D2 = GPIO4
+#define BUTTON_CCW   12        // D6 = GPIO12
+#define BUTTON_FIRE  14        // D5 = GPIO14
+
+#define BRIGHTNESS   50
+
+Adafruit_NeoPixel pixels(
+  NUM_LEDS,
+  LED_PIN,
+  NEO_GRB + NEO_KHZ800
+);
+
+// ==================================================
+// GAME SETTINGS
+// ==================================================
+
+#define START_LIVES      3
+#define MAX_ENEMIES      3
+#define MAX_BULLETS      100
+
+#define ENEMY_START_RADIUS 7
+#define PLAYER_RADIUS      0
+
+#define BULLET_DELAY      30
+#define GAME_FRAME_DELAY  100
+
+#define WIN_SCORE         120
+
+// ==================================================
+// GAME VARIABLES
+// ==================================================
+bool waitingForStart = true;
+uint8_t playerAngle = 0;
+
+#define LONG_PRESS_TIME  30
+#define FAST_MOVE_DELAY  1
+#define FAST_MOVE_STEPS  1
+
+struct MoveButton
+{
+  bool wasPressed;
+  unsigned long pressStart;
+  unsigned long lastRepeat;
+};
+
+MoveButton cwButton  = {false, 0, 0};
+MoveButton ccwButton = {false, 0, 0};
+
+
+// Move shield clockwise or anticlockwise
+void movePlayer(int direction, uint8_t steps)
+{
+  int newAngle = playerAngle + direction * steps;
+
+  while (newAngle < 0)
+    newAngle += NUM_STRIPS;
+
+  while (newAngle >= NUM_STRIPS)
+    newAngle -= NUM_STRIPS;
+
+  playerAngle = newAngle;
+}
+
+// Handle short press and long press
+void handleMoveButton(
+  uint8_t pin,
+  int direction,
+  MoveButton &button)
+{
+  bool pressed = (digitalRead(pin) == LOW);
+  unsigned long now = millis();
+
+  if (pressed)
+  {
+    // Button has just been pressed
+    if (!button.wasPressed)
+    {
+      button.wasPressed = true;
+      button.pressStart = now;
+      button.lastRepeat = now;
+
+      // Short press: move one spoke immediately
+      movePlayer(direction, 1);
+    }
+
+    // Long press: quick continuous movement
+    else if (now - button.pressStart >= LONG_PRESS_TIME)
+    {
+      if (now - button.lastRepeat >= FAST_MOVE_DELAY)
+      {
+        button.lastRepeat = now;
+
+        // Move 3 spokes per repeat
+        movePlayer(direction, FAST_MOVE_STEPS);
+      }
+    }
+  }
+  else
+  {
+    // Button released
+    button.wasPressed = false;
+  }
+}
+
+// Update both movement buttons
+void updatePlayerMovement()
+{
+  handleMoveButton(
+    BUTTON_CW,
+    +1,
+    cwButton
+  );
+
+  handleMoveButton(
+    BUTTON_CCW,
+    -1,
+    ccwButton
+  );
+}
+
+
+//uint8_t playerAngle = 0;
+
+int score = 0;
+int lives = START_LIVES;
+
+bool gameOver = false;
+bool gameWon = false;
+
+unsigned long lastEnemySpawn = 0;
+
+// ==================================================
+// ENEMY STRUCTURE
+// ==================================================
+
+struct Enemy
+{
+  bool active;
+  uint8_t angle;
+  int8_t radius;
+  unsigned long lastMove;
+};
+
+Enemy enemies[MAX_ENEMIES];
+
+// ==================================================
+// BULLET STRUCTURE
+// ==================================================
+
+struct Bullet
+{
+  bool active;
+  uint8_t angle;
+  int8_t radius;
+  unsigned long lastMove;
+};
+
+Bullet bullets[MAX_BULLETS];
+
+// ==================================================
+// LED INDEX MAPPING
+// Inner-to-outer logical radius
+// Alternate strips reverse direction
+// ==================================================
+
+uint16_t getLEDIndex(uint8_t angle, uint8_t radius)
+{
+  if (angle % 2 == 0)
+  {
+    return angle * LEDS_PER_STRIP + radius;
+  }
+  else
+  {
+    return angle * LEDS_PER_STRIP
+         + (LEDS_PER_STRIP - 1 - radius);
+  }
+}
+
+// ==================================================
+// BUTTON HANDLING
+// ==================================================
+
+bool buttonPressed(uint8_t pin)
+{
+  static bool previousCW = HIGH;
+  static bool previousCCW = HIGH;
+  static bool previousFire = HIGH;
+
+  static unsigned long lastCW = 0;
+  static unsigned long lastCCW = 0;
+  static unsigned long lastFire = 0;
+
+  bool current = digitalRead(pin);
+  unsigned long now = millis();
+
+  bool pressed = false;
+
+  if (pin == BUTTON_CW)
+  {
+    if (current == LOW && previousCW == HIGH
+        && now - lastCW > 150)
+    {
+      pressed = true;
+      lastCW = now;
+    }
+
+    previousCW = current;
+  }
+
+  else if (pin == BUTTON_CCW)
+  {
+    if (current == LOW && previousCCW == HIGH
+        && now - lastCCW > 150)
+    {
+      pressed = true;
+      lastCCW = now;
+    }
+
+    previousCCW = current;
+  }
+
+  else if (pin == BUTTON_FIRE)
+  {
+    if (current == LOW && previousFire == HIGH
+        && now - lastFire > 150)
+    {
+      pressed = true;
+      lastFire = now;
+    }
+
+    previousFire = current;
+  }
+
+  return pressed;
+}
+
+// ==================================================
+// SIMPLE PSEUDO-RANDOM GENERATOR
+// ==================================================
+
+uint32_t rngState = 1234567;
+
+uint32_t nextRandom()
+{
+  rngState ^= rngState << 13;
+  rngState ^= rngState >> 17;
+  rngState ^= rngState << 5;
+
+  return rngState;
+}
+
+// ==================================================
+// CLEAR GAME OBJECTS
+// ==================================================
+
+void clearObjects()
+{
+  for (uint8_t i = 0; i < MAX_ENEMIES; i++)
+  {
+    enemies[i].active = false;
+  }
+
+  for (uint8_t i = 0; i < MAX_BULLETS; i++)
+  {
+    bullets[i].active = false;
+  }
+}
+
+// ==================================================
+// START / RESTART GAME
+// ==================================================
+
+void startGame()
+{
+  score = 0;
+  lives = START_LIVES;
+
+  playerAngle = 0;
+
+  gameOver = false;
+  gameWon = false;
+  waitingForStart = false;
+  
+  lastEnemySpawn = millis();
+
+  clearObjects();
+}
+
+// ==================================================
+// FIRE LASER
+// ==================================================
+
+void fireLaser()
+{
+  for (uint8_t i = 0; i < MAX_BULLETS; i++)
+  {
+    if (!bullets[i].active)
+    {
+      bullets[i].active = true;
+      bullets[i].angle = playerAngle;
+      bullets[i].radius = 0;
+      bullets[i].lastMove = millis();
+
+      break;
+    }
+  }
+}
+
+// ==================================================
+// SPAWN ENEMY
+// ==================================================
+
+void spawnEnemy()
+{
+  for (uint8_t i = 0; i < MAX_ENEMIES; i++)
+  {
+    if (!enemies[i].active)
+    {
+      enemies[i].active = true;
+
+      enemies[i].angle =
+        nextRandom() % NUM_STRIPS;
+
+      enemies[i].radius = ENEMY_START_RADIUS;
+
+      enemies[i].lastMove = millis();
+
+      break;
+    }
+  }
+}
+
+// ==================================================
+// MOVE BULLETS
+// ==================================================
+
+void updateBullets()
+{
+  unsigned long now = millis();
+
+  for (uint8_t i = 0; i < MAX_BULLETS; i++)
+  {
+    if (!bullets[i].active)
+      continue;
+
+    if (now - bullets[i].lastMove >= BULLET_DELAY)
+    {
+      bullets[i].lastMove = now;
+
+      bullets[i].radius++;
+
+      if (bullets[i].radius >= LEDS_PER_STRIP)
+      {
+        bullets[i].active = false;
+      }
+    }
+  }
+}
+
+// ==================================================
+// MOVE ENEMIES
+// ==================================================
+
+void updateEnemies()
+{
+  unsigned long now = millis();
+
+  // Game becomes faster as score increases
+  int enemyDelay = 700 - score * 2;
+
+  if (enemyDelay < 450)
+    enemyDelay = 450;
+
+  for (uint8_t i = 0; i < MAX_ENEMIES; i++)
+  {
+    if (!enemies[i].active)
+      continue;
+
+    if (now - enemies[i].lastMove >= enemyDelay)
+    {
+      enemies[i].lastMove = now;
+
+      enemies[i].radius--;
+
+      // Enemy reached the centre
+      if (enemies[i].radius <= PLAYER_RADIUS)
+      {
+        if (enemies[i].angle == playerAngle)
+        {
+          // Shield blocks enemy
+          score += 5;
+
+          // Blue shield flash
+          pixels.setPixelColor(
+            getLEDIndex(playerAngle, 0),
+            pixels.Color(0, 255, 255)
+          );
+        }
+        else
+        {
+          lives--;
+        }
+
+        enemies[i].active = false;
+
+        if (lives <= 0)
+        {
+          gameOver = true;
+        }
+      }
+    }
+  }
+}
+
+// ==================================================
+// CHECK LASER COLLISIONS
+// ==================================================
+
+void checkCollisions()
+{
+  for (uint8_t b = 0; b < MAX_BULLETS; b++)
+  {
+    if (!bullets[b].active)
+      continue;
+
+    for (uint8_t e = 0; e < MAX_ENEMIES; e++)
+    {
+      if (!enemies[e].active)
+        continue;
+
+      if (bullets[b].angle == enemies[e].angle)
+      {
+        int distance =
+          abs(bullets[b].radius - enemies[e].radius);
+
+        if (distance <= 1)
+        {
+          bullets[b].active = false;
+          enemies[e].active = false;
+
+          score += 5;
+
+          break;
+        }
+      }
+    }
+  }
+}
+
+// ==================================================
+// DRAW PLAYER SHIELD
+// ==================================================
+
+void drawPlayer()
+{
+  uint16_t index =
+    getLEDIndex(playerAngle, PLAYER_RADIUS);
+
+  pixels.setPixelColor(
+    index,
+    pixels.Color(0, 100, 255)
+  );
+}
+
+// ==================================================
+// DRAW ENEMIES
+// ==================================================
+
+void drawEnemies()
+{
+  for (uint8_t i = 0; i < MAX_ENEMIES; i++)
+  {
+    if (!enemies[i].active)
+      continue;
+
+    uint16_t index =
+      getLEDIndex(
+        enemies[i].angle,
+        enemies[i].radius
+      );
+
+    pixels.setPixelColor(
+      index,
+      pixels.Color(255, 0, 0)
+    );
+  }
+}
+
+// ==================================================
+// DRAW LASERS
+// ==================================================
+
+void drawBullets()
+{
+  for (uint8_t i = 0; i < MAX_BULLETS; i++)
+  {
+    if (!bullets[i].active)
+      continue;
+
+    uint16_t index =
+      getLEDIndex(
+        bullets[i].angle,
+        bullets[i].radius
+      );
+
+    pixels.setPixelColor(
+      index,
+      pixels.Color(255, 255, 255)
+    );
+
+    // Blue laser trail
+    if (bullets[i].radius > 0)
+    {
+      uint16_t tailIndex =
+        getLEDIndex(
+          bullets[i].angle,
+          bullets[i].radius - 1
+        );
+
+      pixels.setPixelColor(
+        tailIndex,
+        pixels.Color(0, 100, 255)
+      );
+    }
+  }
+}
+
+// ==================================================
+// SCORE / LIFE DISPLAY
+// ==================================================
+
+void drawStatus()
+{
+  // Outer ring shows remaining lives
+  for (uint8_t i = 0; i < lives; i++)
+  {
+    uint8_t angle = i * 8;
+
+    uint16_t index =
+      getLEDIndex(angle, 7);
+
+    pixels.setPixelColor(
+      index,
+      pixels.Color(255, 0, 80)
+    );
+  }
+
+  // Score indicator
+  uint8_t scoreLEDs = score/5;
+
+  for (uint8_t i = 0; i < scoreLEDs; i++)
+  {
+    uint16_t index =
+      getLEDIndex(i, 6);
+
+    pixels.setPixelColor(
+      index,
+      pixels.Color(0, 30, 40)
+    );
+  }
+}
+
+// ==================================================
+// GAME OVER ANIMATION
+// ==================================================
+
+void showGameOver()
+{
+  pixels.clear();
+
+  for (uint8_t angle = 0; angle < NUM_STRIPS; angle++)
+  {
+    for (uint8_t radius = 0;
+         radius < LEDS_PER_STRIP;
+         radius++)
+    {
+      uint16_t index =
+        getLEDIndex(angle, radius);
+
+      pixels.setPixelColor(
+        index,
+        pixels.Color(10, 0, 0)
+      );
+    }
+  }
+
+  pixels.show();
+}
+
+// ==================================================
+// VICTORY ANIMATION
+// ==================================================
+
+void showVictory()
+{
+  pixels.clear();
+
+  // Green and cyan victory pattern
+  for (uint8_t angle = 0; angle < NUM_STRIPS; angle++)
+  {
+    for (uint8_t radius = 0;
+         radius < LEDS_PER_STRIP;
+         radius++)
+    {
+      uint16_t index = getLEDIndex(angle, radius);
+
+      if ((angle + radius) % 2 == 0)
+      {
+        pixels.setPixelColor(
+          index,
+          pixels.Color(0, 255, 40)
+        );
+      }
+      else
+      {
+        pixels.setPixelColor(
+          index,
+          pixels.Color(0, 120, 255)
+        );
+      }
+    }
+  }
+
+  pixels.show();
+  delay(300);
+}
+
+
+void RadialLaser(uint32_t headcolor, uint32_t trail1color, uint32_t trail2color)
+{
+  static uint8_t introStep = 0;
+  static unsigned long lastFrame = 0;
+
+  unsigned long now = millis();
+
+  // Animation speed
+  if (now - lastFrame < 60)
+    return;
+
+  lastFrame = now;
+
+  pixels.clear();
+
+  // Radial laser pattern across all 24 spokes
+  for (uint8_t angle = 0; angle < NUM_STRIPS; angle++)
+  {
+    // Stagger each spoke to create a spiral appearance
+    uint8_t headRadius =
+      (introStep + angle / 3) % LEDS_PER_STRIP;
+
+    // Bright laser head
+    uint16_t headIndex =
+      getLEDIndex(angle, headRadius);
+
+    pixels.setPixelColor(
+      headIndex,
+      headcolor
+    );
+
+    // Cyan trail
+    if (headRadius >= 1)
+    {
+      uint16_t trail1 =
+        getLEDIndex(angle, headRadius - 1);
+
+      pixels.setPixelColor(
+        trail1,
+        trail1color
+      );
+    }
+
+    // Blue trail
+    if (headRadius >= 2)
+    {
+      uint16_t trail2 =
+        getLEDIndex(angle, headRadius - 2);
+
+      pixels.setPixelColor(
+        trail2,
+        trail2color
+      );
+    }
+  }
+
+  pixels.show();
+
+  introStep++;
+
+  if (introStep >= LEDS_PER_STRIP)
+    introStep = 0;
+}
+
+
+// ==================================================
+// SETUP
+// ==================================================
+
+void setup()
+{
+  pinMode(BUTTON_CW, INPUT_PULLUP);
+  pinMode(BUTTON_CCW, INPUT_PULLUP);
+  pinMode(BUTTON_FIRE, INPUT_PULLUP);
+
+  pixels.begin();
+
+  pixels.setBrightness(BRIGHTNESS);
+
+  pixels.clear();
+  pixels.show();
+
+  rngState ^= analogRead(A0);
+
+  waitingForStart = true;
+  gameOver = false;
+
+  clearObjects();
+}
+
+// ==================================================
+// MAIN LOOP
+// ==================================================
+
+void loop()
+{
+
+  // ------------------------------------------
+  // START SCREEN
+  // ------------------------------------------
+
+  if (waitingForStart)
+  {
+    RadialLaser(pixels.Color(50,50,100),pixels.Color(0,20,90),pixels.Color(0,5,90));
+    // Any button starts the game
+    if (buttonPressed(BUTTON_FIRE))
+    {
+      startGame();
+    }
+
+    return;
+  }
+
+   // ------------------------------------------
+  // VICTORY
+  // ------------------------------------------
+  
+  if (gameWon)
+  {
+    showVictory();
+    // Press any button to restart
+    if (buttonPressed(BUTTON_FIRE))
+    {
+      startGame();
+    }
+
+    delay(100);
+    return;
+  }
+
+  // ------------------------------------------
+  // GAME OVER
+  // ------------------------------------------
+  if (gameOver)
+  {
+    //showGameOver();
+    RadialLaser(pixels.Color(100,0,0),pixels.Color(100,30,0),pixels.Color(100,10,0));
+    if (buttonPressed(BUTTON_FIRE))
+    {
+      startGame();
+    }
+
+    delay(100);
+    return;
+  }
+  
+  // ------------------------------------------
+  // PLAYER MOVEMENT
+  // ------------------------------------------
+
+  updatePlayerMovement();
+
+  // Fire button
+  if (buttonPressed(BUTTON_FIRE))
+  {
+    fireLaser();
+  }
+
+  // Spawn enemies
+  int spawnDelay = 900 - score * 8;
+
+  if (spawnDelay < 250)
+    spawnDelay = 250;
+
+  if (millis() - lastEnemySpawn >= spawnDelay)
+  {
+    lastEnemySpawn = millis();
+
+    spawnEnemy();
+  }
+
+  updateBullets();
+
+  updateEnemies();
+
+  checkCollisions();
+
+  // Check victory condition
+  if (score >= WIN_SCORE)
+  {
+    gameWon = true;
+  }
+
+  // Render game
+  pixels.clear();
+
+  drawPlayer();
+  drawEnemies();
+  drawBullets();
+  drawStatus();
+
+  pixels.show();
+
+  delay(GAME_FRAME_DELAY);
+}
